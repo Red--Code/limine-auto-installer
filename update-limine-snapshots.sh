@@ -38,6 +38,16 @@ mapfile -t ACTIVE_KERNELS < <(
 )
 ((${#ACTIVE_KERNELS[@]})) || die "No matching /boot/vmlinuz-* and /boot/initrd.img-* pairs found."
 
+# Build a dedicated initramfs that replaces the root before initramfs mounts it.
+[[ "$ROOT_SUBVOL_PATH" != "/" && -n "$ROOT_SUBVOL_PATH" ]] || die "In-place restore requires a non-top-level ROOT_SUBVOL_PATH."
+restore_root_rel=${ROOT_SUBVOL_PATH#/}
+case "$restore_root_rel" in "$CLONE_BASE"/*) ;; *) die "ROOT_SUBVOL_PATH must be inside CLONE_BASE for safe in-place restore."; esac
+RESTORE_VERSION=${ACTIVE_KERNELS[0]}
+[[ -x /usr/local/sbin/build-limine-snapper-restore-initrd ]] || die "Restore initramfs builder is missing; rerun the updated installer."
+RESTORE_INITRD=$(/usr/local/sbin/build-limine-snapper-restore-initrd "$RESTORE_VERSION")
+install -m 0644 "/boot/vmlinuz-$RESTORE_VERSION" "$ESP_DIR/vmlinuz-restore-$RESTORE_VERSION"
+install -m 0644 "$RESTORE_INITRD" "$ESP_DIR/initrd-restore-$RESTORE_VERSION.img"
+
 # Build standard Ubuntu entries and snapshot entries into a temporary block.
 BLOCK=$(mktemp)
 trap 'rm -f "$BLOCK"; cleanup' EXIT
@@ -64,6 +74,7 @@ trap 'rm -f "$BLOCK"; cleanup' EXIT
     snapshot_paths=("$SNAPSHOT_SOURCE_DIR"/*/snapshot)
     shopt -u nullglob
     snapshot_count=0
+    restore_count=0
 
     for source in "${snapshot_paths[@]}"; do
         [[ -d "$source" ]] || continue
@@ -75,6 +86,14 @@ trap 'rm -f "$BLOCK"; cleanup' EXIT
             say "Skipping $id: source is not a Btrfs subvolume"
             continue
         fi
+
+        echo
+        echo "//Restore root from Snapper snapshot $id (DESTRUCTIVE)"
+        echo '    protocol: linux'
+        echo "    path: boot():/EFI/$EFI_DIR_NAME/vmlinuz-restore-$RESTORE_VERSION"
+        echo "    module_path: boot():/EFI/$EFI_DIR_NAME/initrd-restore-$RESTORE_VERSION.img"
+        echo "    cmdline: root=$ROOT_ARGUMENT rootfstype=btrfs rootflags=subvol=$restore_root_rel ro quiet splash limine_snapper_restore=$id $EXTRA_CMDLINE"
+        ((restore_count+=1))
 
         if [[ ! -e "$clone" ]]; then
             say "Creating writable clone for snapshot $id"
@@ -124,7 +143,7 @@ trap 'rm -f "$BLOCK"; cleanup' EXIT
     done
     echo
     echo '# END GENERATED SNAPPER'
-    say "Generated $snapshot_count snapshot boot entries."
+    say "Generated $snapshot_count writable snapshot entries and $restore_count destructive in-place restore entries."
 } >"$BLOCK"
 
 # Preserve all user config outside the two managed marker blocks.
