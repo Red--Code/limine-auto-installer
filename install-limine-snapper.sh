@@ -1,407 +1,313 @@
-
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# ============================================================
-# Ubuntu Limine + Snapper installer
-#
-# Target:
-#   UEFI
-#   Btrfs root: /dev/nvme0n1p2
-#   Btrfs root subvolume: ID 5
-#   EFI: /boot/efi
-#   Snapper config: Ario_Tek1
-#
-# Limine kernel/initramfs paths use boot()
-# GRUB is preserved.
-# ============================================================
+# Interactive UEFI installer for Ubuntu + Btrfs + Snapper.
+# Installs Limine alongside GRUB; it does not overwrite the fallback EFI loader.
 
-[[ $EUID -eq 0 ]] || {
-    echo "ERROR: Run with sudo bash."
-    exit 1
-}
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+UPDATER_SOURCE="$SCRIPT_DIR/update-limine-snapshots.sh"
+CONFIG_FILE=/etc/limine-snapper.conf
+INSTALL_DIR=/usr/local/sbin
+EFI_DIR_NAME=ubuntu-limine
 
-LOG="/var/log/limine-snapper-install.log"
-exec > >(tee -a "$LOG") 2>&1
+say() { printf '\n==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+ask() { local prompt="$1" default="$2" answer; read -r -p "$prompt [$default]: " answer; printf '%s' "${answer:-$default}"; }
 
-die() {
-    echo "ERROR: $*" >&2
-    exit 1
-}
+[[ $EUID -eq 0 ]] || die "Run with sudo: sudo $0"
+[[ -f "$UPDATER_SOURCE" ]] || die "Place update-limine-snapshots.sh beside this installer."
+[[ -d /sys/firmware/efi ]] || die "This installer currently supports UEFI installations only."
 
-echo "=========================================="
-echo " Ubuntu Limine + Snapper Installer"
-echo "=========================================="
-
-# ------------------------------------------------------------
-# Configuration
-# ------------------------------------------------------------
-
-ROOT_DEVICE="/dev/nvme0n1p2"
-ROOT_SUBVOL="5"
-
-ESP="/boot/efi"
-LIMINE_DIR="$ESP/EFI/ubuntu-limine"
-SNAPPER_CONFIG="Ario_Tek1"
-
-# ------------------------------------------------------------
-# Preflight checks
-# ------------------------------------------------------------
-
-[[ -d /sys/firmware/efi ]] ||
-    die "System is not booted in UEFI mode."
-
-[[ "$(uname -m)" == "x86_64" ]] ||
-    die "Only x86_64 is supported."
-
-[[ -b "$ROOT_DEVICE" ]] ||
-    die "Root device $ROOT_DEVICE does not exist."
-
-[[ "$(findmnt -nro FSTYPE /)" == "btrfs" ]] ||
-    die "Root filesystem is not Btrfs."
-
-[[ "$(findmnt -nro SOURCE /)" == "$ROOT_DEVICE" ]] ||
-    die "Root device does not match expected $ROOT_DEVICE."
-
-[[ "$(findmnt -nro OPTIONS /)" == *"subvolid=5"* ]] ||
-    die "Expected Btrfs root subvolume ID 5."
-
-[[ -f "/etc/snapper/configs/$SNAPPER_CONFIG" ]] ||
-    die "Snapper configuration $SNAPPER_CONFIG not found."
-
-mountpoint -q "$ESP" ||
-    die "$ESP is not mounted."
-
-[[ "$(findmnt -nro FSTYPE "$ESP")" == "vfat" ]] ||
-    die "EFI partition must be FAT32."
-
-ESP_SOURCE="$(findmnt -nro SOURCE "$ESP")"
-
-ESP_DISK="/dev/$(lsblk -no PKNAME "$ESP_SOURCE")"
-ESP_PART="$(lsblk -no PARTN "$ESP_SOURCE")"
-
-[[ -b "$ESP_DISK" && -n "$ESP_PART" ]] ||
-    die "Cannot determine EFI disk and partition."
-
-if command -v mokutil >/dev/null 2>&1 &&
-   mokutil --sb-state 2>/dev/null | grep -qi enabled; then
-    die "Secure Boot is enabled. Disable it before installing Limine."
+MISSING=()
+for cmd in findmnt lsblk blkid btrfs snapper efibootmgr curl jq tar; do
+    command -v "$cmd" >/dev/null 2>&1 || MISSING+=("$cmd")
+done
+if ((${#MISSING[@]})); then
+    say "Installing required packages: ${MISSING[*]}"
+    apt-get update
+    apt-get install -y btrfs-progs snapper efibootmgr curl jq
+fi
+if ! command -v whiptail >/dev/null 2>&1 && ! command -v dialog >/dev/null 2>&1; then
+    say "Installing whiptail for interactive selection menus"
+    apt-get update
+    apt-get install -y whiptail
 fi
 
-echo
-echo "Root device:     $ROOT_DEVICE"
-echo "Root subvolume:  $ROOT_SUBVOL"
-echo "EFI mountpoint:  $ESP"
-echo "EFI device:      $ESP_SOURCE"
-echo "EFI disk:        $ESP_DISK"
-echo "EFI partition:   $ESP_PART"
-echo "Snapper config:  $SNAPPER_CONFIG"
-echo
+[[ "$(findmnt -no FSTYPE /)" == btrfs ]] || die "The currently mounted root filesystem is not Btrfs."
 
-read -r -p "Continue installation? [y/N] " answer
-[[ "$answer" =~ ^[Yy]$ ]] || exit 0
+# Prefer graphical/text selection menus; numbered fallback works over SSH too.
+menu_select() {
+    local title="$1" prompt="$2" default="${3:-}"; shift 3
+    local -a items=("$@")
+    local choice=""
+    if command -v whiptail >/dev/null 2>&1; then
+        choice=$(whiptail --title "$title" --default-item "$default" --menu "$prompt" 22 100 14 "${items[@]}" 3>&1 1>&2 2>&3) || die "Selection cancelled."
+    elif command -v dialog >/dev/null 2>&1; then
+        choice=$(dialog --stdout --title "$title" --default-item "$default" --menu "$prompt" 22 100 14 "${items[@]}") || die "Selection cancelled."
+    else
+        echo "$title" >&2
+        echo "$prompt" >&2
+        local i
+        for ((i=0; i<${#items[@]}; i+=2)); do printf '  %s) %s\n' "$items[i]" "$items[i+1]" >&2; done
+        read -r -p "Select [${default:-1}]: " choice
+        choice=${choice:-$default}
+    fi
+    printf '%s' "$choice"
+}
 
-# ------------------------------------------------------------
-# Backup
-# ------------------------------------------------------------
+say "Discovering storage devices and mount points"
 
-BACKUP="/root/limine-backup-$(date +%Y%m%d-%H%M%S)"
+# EFI candidates must already be mounted FAT filesystems. This avoids guessing
+# mount paths or accidentally writing to an unmounted directory on the root FS.
+ESP_ITEMS=()
+while IFS='|' read -r dev fstype size label uuid mnt; do
+    [[ "$fstype" == vfat && -n "$mnt" ]] || continue
+    desc="$dev | $size | ${label:-no-label} | $mnt"
+    ESP_ITEMS+=("$mnt" "$desc")
+done < <(lsblk -rpno NAME,FSTYPE,SIZE,LABEL,UUID,MOUNTPOINTS | awk 'BEGIN{OFS="|"} {print $1,$2,$3,$4,$5,$6}')
 
-mkdir -p "$BACKUP"
+# Also include common EFI mount paths if findmnt knows about them.
+if ((${#ESP_ITEMS[@]} == 0)); then
+    die "No mounted FAT EFI partition found. Mount your EFI System Partition, then rerun."
+fi
+ESP_CANDIDATE=""
+for p in /boot/efi /efi /boot; do
+    for ((i=0; i<${#ESP_ITEMS[@]}; i+=2)); do [[ "${ESP_ITEMS[i]}" == "$p" ]] && ESP_CANDIDATE="$p"; done
+    [[ -n "$ESP_CANDIDATE" ]] && break
+done
+[[ -n "$ESP_CANDIDATE" ]] || ESP_CANDIDATE="${ESP_ITEMS[0]}"
+ESP_MOUNT=$(menu_select "EFI System Partition" "Select the mounted EFI System Partition:" "$ESP_CANDIDATE" "${ESP_ITEMS[@]}")
+[[ "$(findmnt -no FSTYPE "$ESP_MOUNT" 2>/dev/null || true)" == vfat ]] || die "$ESP_MOUNT is not a mounted FAT filesystem."
 
-cp -a "$ESP/EFI" "$BACKUP/" 2>/dev/null || true
-cp -a /etc/fstab "$BACKUP/"
-cp -a /etc/default/grub "$BACKUP/" 2>/dev/null || true
+# Offer discovered Btrfs block devices, showing size/label/mountpoint.
+BTRFS_ITEMS=()
+while IFS='|' read -r dev size label uuid mnts; do
+    [[ -n "$dev" ]] || continue
+    desc="$dev | $size | ${label:-no-label} | ${mnts:-not-mounted}"
+    BTRFS_ITEMS+=("$dev" "$desc")
+done < <(lsblk -rpno NAME,FSTYPE,SIZE,LABEL,UUID,MOUNTPOINTS | awk '$2=="btrfs" {printf "%s|%s|%s|%s|%s\n",$1,$3,$4,$5,$6}')
+((${#BTRFS_ITEMS[@]})) || die "No Btrfs block devices discovered."
+ROOT_SOURCE=$(findmnt -no SOURCE / | sed 's/\[.*$//')
+root_default="$ROOT_SOURCE"
+found_root=0
+for ((i=0; i<${#BTRFS_ITEMS[@]}; i+=2)); do [[ "${BTRFS_ITEMS[i]}" == "$ROOT_SOURCE" ]] && found_root=1; done
+((found_root)) || root_default="${BTRFS_ITEMS[0]}"
+ROOT_SOURCE=$(menu_select "Btrfs Root Device" "Select the Btrfs device containing the currently running Ubuntu root:" "$root_default" "${BTRFS_ITEMS[@]}")
 
-echo "Backup created: $BACKUP"
+# Select how the kernel should identify the root block device. UUID/PARTUUID
+# are offered as choices, but device path is available and can be selected.
+ROOT_UUID=$(blkid -s UUID -o value "$ROOT_SOURCE" 2>/dev/null || true)
+ROOT_PARTUUID=$(blkid -s PARTUUID -o value "$ROOT_SOURCE" 2>/dev/null || true)
+ROOT_ID_ITEMS=("$ROOT_SOURCE" "Device path: $ROOT_SOURCE")
+[[ -n "$ROOT_UUID" ]] && ROOT_ID_ITEMS+=("UUID=$ROOT_UUID" "Filesystem UUID: $ROOT_UUID")
+[[ -n "$ROOT_PARTUUID" ]] && ROOT_ID_ITEMS+=("PARTUUID=$ROOT_PARTUUID" "Partition UUID: $ROOT_PARTUUID")
+ROOT_ARGUMENT=$(menu_select "Kernel Root Argument" "Choose how Limine passes the root device to Linux:" "$ROOT_SOURCE" "${ROOT_ID_ITEMS[@]}")
 
-# ------------------------------------------------------------
-# Install dependencies
-# ------------------------------------------------------------
-
-export DEBIAN_FRONTEND=noninteractive
-
-apt-get update
-
-apt-get install -y \
-    snapper \
-    btrfs-progs \
-    curl \
-    jq \
-    efibootmgr
-
-# ------------------------------------------------------------
-# Configure existing Snapper
-# ------------------------------------------------------------
-
-echo "Using existing Snapper configuration: $SNAPPER_CONFIG"
-
-systemctl enable --now snapper-timeline.timer
-systemctl enable --now snapper-cleanup.timer
-
-# ------------------------------------------------------------
-# APT pre/post snapshots
-# ------------------------------------------------------------
-
-cat >/usr/local/sbin/snapper-apt-pre <<'EOF'
-#!/usr/bin/env bash
-set -e
-
-mkdir -p /run/snapper-apt
-
-snapper -c Ario_Tek1 create \
-    --type pre \
-    --print-number \
-    --description "Before APT transaction" \
-    > /run/snapper-apt/pre-number
-EOF
-
-cat >/usr/local/sbin/snapper-apt-post <<'EOF'
-#!/usr/bin/env bash
-set -e
-
-FILE="/run/snapper-apt/pre-number"
-
-[[ -s "$FILE" ]] || exit 0
-
-PRE="$(cat "$FILE")"
-
-snapper -c Ario_Tek1 create \
-    --type post \
-    --pre-number "$PRE" \
-    --description "After APT transaction"
-
-rm -f "$FILE"
-EOF
-
-chmod 755 \
-    /usr/local/sbin/snapper-apt-pre \
-    /usr/local/sbin/snapper-apt-post
-
-cat >/etc/apt/apt.conf.d/80snapper <<'EOF'
-DPkg::Pre-Invoke {
-    "if [ -x /usr/local/sbin/snapper-apt-pre ]; then /usr/local/sbin/snapper-apt-pre || echo 'Snapper pre-snapshot failed'; fi";
-};
-
-DPkg::Post-Invoke {
-    "if [ -x /usr/local/sbin/snapper-apt-post ]; then /usr/local/sbin/snapper-apt-post || echo 'Snapper post-snapshot failed'; fi";
-};
-EOF
-
-# ------------------------------------------------------------
-# Download official Limine binary release
-# ------------------------------------------------------------
-
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
-echo "Downloading Limine..."
-
-RELEASE_JSON="$TMP/release.json"
-
-curl -fsSL \
-    https://api.github.com/repos/Limine-Bootloader/Limine/releases/latest \
-    -o "$RELEASE_JSON"
-
-DOWNLOAD_URL="$(
-    jq -r '
-      [.assets[]
-       | select(.name | test("^limine-binary.*\\.tar\\.gz$"))]
-      | first
-      | .browser_download_url // empty
-    ' "$RELEASE_JSON"
-)"
-
-[[ -n "$DOWNLOAD_URL" ]] ||
-    die "Could not find Limine binary release."
-
-curl -fL "$DOWNLOAD_URL" -o "$TMP/limine.tar.gz"
-
-tar -xzf "$TMP/limine.tar.gz" -C "$TMP"
-
-EFI_BINARY="$(
-    find "$TMP" -type f \
-        -iname "BOOTX64.EFI" |
-    head -n1
-)"
-
-[[ -n "$EFI_BINARY" ]] ||
-    die "BOOTX64.EFI not found in release."
-
-# ------------------------------------------------------------
-# Install Limine EFI binary
-# ------------------------------------------------------------
-
-mkdir -p "$LIMINE_DIR"
-
-cp "$EFI_BINARY" "$LIMINE_DIR/limine_x64.efi"
-
-chmod 644 "$LIMINE_DIR/limine_x64.efi"
-
-# ------------------------------------------------------------
-# Create Limine configuration updater
-# ------------------------------------------------------------
-
-cat >/usr/local/sbin/update-limine-config <<'EOF'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-
-ROOT_DEVICE="/dev/nvme0n1p2"
-ROOT_SUBVOL="5"
-
-ESP="/boot/efi"
-LIMINE_DIR="$ESP/EFI/ubuntu-limine"
-
-mkdir -p "$LIMINE_DIR"
-
-# Find the two newest installed kernels.
-mapfile -t VERSIONS < <(
-    find /boot -maxdepth 1 -type f \
-        -name 'vmlinuz-*' \
-        -printf '%f\n' |
-    sed 's/^vmlinuz-//' |
-    sort -Vr |
-    head -n 2
+ROOT_FSROOT=$(findmnt -no FSROOT /)
+if [[ "$ROOT_FSROOT" == / || -z "$ROOT_FSROOT" ]]; then
+    ROOT_SUBVOL_FLAGS=subvolid=5
+else
+    ROOT_SUBVOL_FLAGS="subvol=${ROOT_FSROOT#/}"
+fi
+ROOT_SUBVOL_ITEMS=(
+    "$ROOT_SUBVOL_FLAGS" "Currently running root: $ROOT_FSROOT"
+    "subvolid=5" "Btrfs top-level (only choose if Ubuntu root is top-level)"
 )
+ROOT_SUBVOL_FLAGS=$(menu_select "Ubuntu Root Subvolume" "Select the subvolume used by the currently running Ubuntu installation:" "$ROOT_SUBVOL_FLAGS" "${ROOT_SUBVOL_ITEMS[@]}")
 
-[[ ${#VERSIONS[@]} -gt 0 ]] ||
-    {
-        echo "No installed kernels found."
-        exit 1
-    }
+say "Snapper configuration"
+# Snapper 0.10 (including Ubuntu packages) commonly stores config files
+# without a .conf suffix. Use Snapper itself as the authoritative config list.
+SNAP_CONFIGS=()
+while IFS= read -r c; do
+    [[ -n "$c" && "$c" != Config && "$c" != -* ]] || continue
+    [[ -f "/etc/snapper/configs/$c" || -f "/etc/snapper/configs/$c.conf" ]] || continue
+    SNAP_CONFIGS+=("$c")
+done < <(snapper list-configs 2>/dev/null | awk -F'|' 'NR>2 {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); if ($1 != "") print $1}')
+((${#SNAP_CONFIGS[@]})) || die "snapper list-configs returned no usable configurations. Check /etc/snapper/configs/."
 
-# Preserve useful existing kernel arguments.
-CMDLINE_EXTRA=""
+snapper_config_file() {
+    local name="$1"
+    if [[ -f "/etc/snapper/configs/$name" ]]; then
+        printf '%s' "/etc/snapper/configs/$name"
+    elif [[ -f "/etc/snapper/configs/$name.conf" ]]; then
+        printf '%s' "/etc/snapper/configs/$name.conf"
+    else
+        return 1
+    fi
+}
+read_config_value() {
+    local file="$1" key="$2"
+    awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); sub(/^\"/, ""); sub(/\"$/, ""); print; exit}' "$file"
+}
+SNAP_ITEMS=()
+for c in "${SNAP_CONFIGS[@]}"; do
+    cfg_file=$(snapper_config_file "$c")
+    subvol=$(read_config_value "$cfg_file" SUBVOLUME)
+    snapdir_setting=$(read_config_value "$cfg_file" SNAPSHOT_DIRECTORY)
+    snapdir_setting=${snapdir_setting:-.snapshots}
+    if [[ "$snapdir_setting" == /* ]]; then
+        snapdir="$snapdir_setting"
+    else
+        snapdir="${subvol%/}/$snapdir_setting"
+        [[ "$subvol" == / ]] && snapdir="/$snapdir_setting"
+    fi
+    SNAP_ITEMS+=("$c" "Config: $c | subvolume: ${subvol:-unknown} | snapshots: $snapdir")
+done
+SNAP_DEFAULT="${SNAP_CONFIGS[0]}"
+SNAP_CONFIG=$(menu_select "Snapper Configuration" "Select the Snapper configuration to integrate with Limine:" "$SNAP_DEFAULT" "${SNAP_ITEMS[@]}")
+SNAP_CFG_FILE=$(snapper_config_file "$SNAP_CONFIG") || die "Snapper config file for $SNAP_CONFIG was not found."
+SNAP_SUBVOL=$(read_config_value "$SNAP_CFG_FILE" SUBVOLUME)
+[[ -n "$SNAP_SUBVOL" ]] || die "Could not read SUBVOLUME from $SNAP_CFG_FILE."
+SNAPSHOT_DIR_SETTING=$(read_config_value "$SNAP_CFG_FILE" SNAPSHOT_DIRECTORY)
+SNAPSHOT_DIR_SETTING=${SNAPSHOT_DIR_SETTING:-.snapshots}
+if [[ "$SNAPSHOT_DIR_SETTING" == /* ]]; then
+    SNAPSHOT_DIR="$SNAPSHOT_DIR_SETTING"
+else
+    SNAPSHOT_DIR="${SNAP_SUBVOL%/}/$SNAPSHOT_DIR_SETTING"
+    [[ "$SNAP_SUBVOL" == / ]] && SNAPSHOT_DIR="/$SNAPSHOT_DIR_SETTING"
+fi
+[[ -d "$SNAPSHOT_DIR" ]] || die "Snapper snapshot directory not found at $SNAPSHOT_DIR. Check SNAPSHOT_DIRECTORY in $SNAP_CFG_FILE."
 
-if [[ -r /proc/cmdline ]]; then
-    read -r -a ARGS <<< "$(cat /proc/cmdline)"
-
-    for arg in "${ARGS[@]}"; do
-        case "$arg" in
-            BOOT_IMAGE=*|root=*|rootflags=*)
-                continue
-                ;;
-        esac
-
-        CMDLINE_EXTRA+=" $arg"
-    done
+say "Limine bootloader"
+ARCH=$(uname -m)
+case "$ARCH" in
+    x86_64) EFI_BINARY=BOOTX64.EFI ;;
+    aarch64|arm64) EFI_BINARY=BOOTAA64.EFI ;;
+    *) die "Unsupported architecture: $ARCH" ;;
+esac
+if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi enabled; then
+    echo "WARNING: Secure Boot is enabled. The upstream Limine EFI binary is not signed for your machine."
+    read -r -p "Continue anyway? You will need to disable Secure Boot or sign/enroll the binary. [y/N] " sb
+    [[ "$sb" =~ ^[Yy]$ ]] || die "Cancelled because Secure Boot is enabled."
 fi
 
-CMDLINE="root=$ROOT_DEVICE rootflags=subvolid=$ROOT_SUBVOL${CMDLINE_EXTRA}"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+ASSET_URL=$(curl -fsSL https://api.github.com/repos/Limine-Bootloader/Limine/releases/latest | jq -r '.assets[] | select(.name=="limine-binary.tar.xz") | .browser_download_url' | head -n1)
+[[ -n "$ASSET_URL" && "$ASSET_URL" != null ]] || die "Could not locate the official Limine binary release asset."
+curl -fL "$ASSET_URL" -o "$WORK/limine-binary.tar.xz"
+tar -xf "$WORK/limine-binary.tar.xz" -C "$WORK"
+EFI_BINARY_PATH=$(find "$WORK" -type f -name "$EFI_BINARY" -print -quit)
+[[ -n "$EFI_BINARY_PATH" ]] || die "$EFI_BINARY not found in the official binary archive."
 
-CONF="$LIMINE_DIR/limine.conf"
-TEMP_CONF="$LIMINE_DIR/limine.conf.tmp"
+EFI_DIR="$ESP_MOUNT/EFI/$EFI_DIR_NAME"
+mkdir -p "$EFI_DIR"
+if [[ -f "$EFI_DIR/$EFI_BINARY" ]]; then cp -a "$EFI_DIR/$EFI_BINARY" "$EFI_DIR/$EFI_BINARY.backup.$(date +%Y%m%d-%H%M%S)"; fi
+install -m 0644 "$EFI_BINARY_PATH" "$EFI_DIR/$EFI_BINARY"
 
-# Remove only managed kernel copies.
-find "$LIMINE_DIR" -maxdepth 1 -type f \
-    \( -name 'vmlinuz-*' -o -name 'initrd.img-*' \) \
-    -delete
+# Preserve current kernel command-line options except root/rootflags and transient boot image fields.
+EXTRA_CMDLINE=$(tr ' ' '\n' </proc/cmdline | { grep -Ev '^(root|rootflags|BOOT_IMAGE|initrd)=' || true; } | paste -sd' ' -)
+EXTRA_CMDLINE=$(ask "Additional kernel command-line parameters" "$EXTRA_CMDLINE")
+ESP_MOUNT=$(realpath "$ESP_MOUNT")
+CLONE_BASE=".limine-snapshots/$SNAP_CONFIG"
 
-cat >"$TEMP_CONF" <<CONFIG
+install -d "$INSTALL_DIR"
+install -m 0755 "$UPDATER_SOURCE" "$INSTALL_DIR/update-limine-snapshots"
+cat >"$CONFIG_FILE" <<CFG
+# Generated by install-limine-snapper.sh. Edit values here or rerun installer.
+ESP_MOUNT=$(printf '%q' "$ESP_MOUNT")
+EFI_DIR_NAME=$(printf '%q' "$EFI_DIR_NAME")
+EFI_BINARY=$(printf '%q' "$EFI_BINARY")
+ROOT_DEVICE=$(printf '%q' "$ROOT_SOURCE")
+ROOT_ARGUMENT=$(printf '%q' "$ROOT_ARGUMENT")
+ROOT_SUBVOL_FLAGS=$(printf '%q' "$ROOT_SUBVOL_FLAGS")
+SNAPPER_CONFIG=$(printf '%q' "$SNAP_CONFIG")
+SNAPSHOT_DIR=$(printf '%q' "$SNAPSHOT_DIR")
+CLONE_BASE=$(printf '%q' "$CLONE_BASE")
+EXTRA_CMDLINE=$(printf '%q' "$EXTRA_CMDLINE")
+CFG
+chmod 0600 "$CONFIG_FILE"
+
+# Create a Limine config if none exists; updater owns only its marked generated block.
+LIMINE_CONF="$EFI_DIR/limine.conf"
+if [[ ! -f "$LIMINE_CONF" ]]; then
+    cat >"$LIMINE_CONF" <<'CFG'
 timeout: 5
 default_entry: 1
 remember_last_entry: yes
+CFG
+else
+    cp -a "$LIMINE_CONF" "$LIMINE_CONF.backup.$(date +%Y%m%d-%H%M%S)"
+fi
 
-CONFIG
+# Create (or reuse) the Limine UEFI entry, then place it first in BootOrder.
+# Existing boot entries are retained in their original relative order.
+ESP_SOURCE=$(findmnt -no SOURCE "$ESP_MOUNT" | sed 's/\[.*$//')
+ESP_DISK=$(lsblk -no PKNAME "$ESP_SOURCE" | head -n1)
+ESP_PART=$(lsblk -no PARTN "$ESP_SOURCE" | head -n1)
+[[ -n "$ESP_DISK" && -n "$ESP_PART" ]] || die "Could not determine the parent disk/partition for $ESP_SOURCE."
 
-for VERSION in "${VERSIONS[@]}"; do
+EFI_LOADER_PATH="\\EFI\\$EFI_DIR_NAME\\$EFI_BINARY"
+EFIBOOT_BEFORE=$(efibootmgr -v) || die "efibootmgr could not read UEFI boot entries. Are EFI variables available?"
+LIMINE_ENTRY=$(printf '%s\n' "$EFIBOOT_BEFORE" | grep -Fi "$EFI_LOADER_PATH" | sed -n '1{s/^Boot\([[:xdigit:]]\{4\}\).*/\1/p;}')
 
-    KERNEL="/boot/vmlinuz-$VERSION"
-    INITRD="/boot/initrd.img-$VERSION"
+if [[ -z "$LIMINE_ENTRY" ]]; then
+    say "Creating Ubuntu Limine UEFI entry"
+    efibootmgr --create-only --disk "/dev/$ESP_DISK" --part "$ESP_PART" --label "Ubuntu Limine" --loader "$EFI_LOADER_PATH" || die "Failed to create the Ubuntu Limine UEFI entry."
+    EFIBOOT_AFTER=$(efibootmgr -v) || die "Could not read UEFI entries after creating Limine entry."
+    LIMINE_ENTRY=$(printf '%s\n' "$EFIBOOT_AFTER" | grep -Fi "$EFI_LOADER_PATH" | sed -n '1{s/^Boot\([[:xdigit:]]\{4\}\).*/\1/p;}')
+fi
+[[ "$LIMINE_ENTRY" =~ ^[[:xdigit:]]{4}$ ]] || die "Could not identify the Ubuntu Limine UEFI boot number. Run 'sudo efibootmgr -v' and inspect the Ubuntu Limine entry."
 
-    [[ -f "$KERNEL" ]] || continue
-    [[ -f "$INITRD" ]] || continue
+CURRENT_BOOT_ORDER=$(printf '%s\n' "${EFIBOOT_AFTER:-$EFIBOOT_BEFORE}" | sed -n 's/^BootOrder: *//p' | head -n1 | tr '[:lower:]' '[:upper:]')
+LIMINE_ENTRY=${LIMINE_ENTRY^^}
+NEW_BOOT_ORDER="$LIMINE_ENTRY"
+if [[ -n "$CURRENT_BOOT_ORDER" ]]; then
+    IFS=',' read -r -a ORDER_ITEMS <<< "$CURRENT_BOOT_ORDER"
+    for boot_id in "${ORDER_ITEMS[@]}"; do
+        boot_id=${boot_id^^}
+        [[ "$boot_id" =~ ^[[:xdigit:]]{4}$ ]] || continue
+        [[ "$boot_id" == "$LIMINE_ENTRY" ]] && continue
+        NEW_BOOT_ORDER+=",$boot_id"
+    done
+fi
+say "Setting Ubuntu Limine first in UEFI BootOrder"
+efibootmgr --bootorder "$NEW_BOOT_ORDER" || die "Failed to update UEFI BootOrder. The Limine entry exists, but firmware may reject boot-order changes."
 
-    echo "Copying kernel $VERSION..."
+# Periodic sync catches Snapper snapshots created by GUI tools and kernel updates.
+cat >/etc/systemd/system/limine-snapper-update.service <<'UNIT'
+[Unit]
+Description=Update Limine entries for Ubuntu and Snapper snapshots
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/update-limine-snapshots
+UNIT
+cat >/etc/systemd/system/limine-snapper-update.timer <<'UNIT'
+[Unit]
+Description=Periodically synchronize Limine Snapper entries
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now limine-snapper-update.timer
 
-    cp "$KERNEL" "$LIMINE_DIR/"
-    cp "$INITRD" "$LIMINE_DIR/"
-
-    cat >>"$TEMP_CONF" <<CONFIG
-/Ubuntu Linux $VERSION
-    protocol: linux
-    path: boot():/EFI/ubuntu-limine/vmlinuz-$VERSION
-    module_path: boot():/EFI/ubuntu-limine/initrd.img-$VERSION
-    cmdline: $CMDLINE
-
-CONFIG
-
+# Also refresh after Debian/Ubuntu kernel package operations.
+for hookdir in /etc/kernel/postinst.d /etc/kernel/postrm.d; do
+    mkdir -p "$hookdir"
+    cat >"$hookdir/zz-limine-snapper" <<'HOOK'
+#!/bin/sh
+/usr/local/sbin/update-limine-snapshots >/var/log/limine-snapper-update.log 2>&1 || true
+HOOK
+    chmod 0755 "$hookdir/zz-limine-snapper"
 done
 
-mv "$TEMP_CONF" "$CONF"
+say "Generating initial Limine menu"
+"$INSTALL_DIR/update-limine-snapshots"
 
-echo "Limine configuration updated."
+cat <<EOF
+
+Installation files:
+  EFI loader: $EFI_DIR/$EFI_BINARY
+  Limine config: $LIMINE_CONF
+  Settings: $CONFIG_FILE
+  Updater: $INSTALL_DIR/update-limine-snapshots
+
+The 'Ubuntu Limine' UEFI entry is now first in BootOrder. Existing entries, including GRUB, were preserved after it.
+GRUB has not been removed. If your firmware ignores BootOrder, select Limine once from its boot menu.
+Secure Boot must be disabled unless you sign/enroll the Limine EFI binary.
 EOF
-
-chmod 755 /usr/local/sbin/update-limine-config
-
-# ------------------------------------------------------------
-# Initial kernel synchronization
-# ------------------------------------------------------------
-
-/usr/local/sbin/update-limine-config
-
-# ------------------------------------------------------------
-# Kernel update hooks
-# ------------------------------------------------------------
-
-cat >/etc/kernel/postinst.d/zz-update-limine <<'EOF'
-#!/usr/bin/env bash
-/usr/local/sbin/update-limine-config
-EOF
-
-cat >/etc/kernel/postrm.d/zz-update-limine <<'EOF'
-#!/usr/bin/env bash
-/usr/local/sbin/update-limine-config
-EOF
-
-chmod 755 \
-    /etc/kernel/postinst.d/zz-update-limine \
-    /etc/kernel/postrm.d/zz-update-limine
-
-# ------------------------------------------------------------
-# Register UEFI entry
-# Do not modify BootOrder.
-# ------------------------------------------------------------
-
-efibootmgr -C \
-    -d "$ESP_DISK" \
-    -p "$ESP_PART" \
-    -L "Ubuntu Limine" \
-    -l '\EFI\ubuntu-limine\limine_x64.efi'
-
-# ------------------------------------------------------------
-# Finish
-# ------------------------------------------------------------
-
-echo
-echo "=========================================="
-echo " Installation completed!"
-echo "=========================================="
-
-echo
-echo "Limine EFI:"
-echo "$LIMINE_DIR/limine_x64.efi"
-
-echo
-echo "Limine config:"
-cat "$LIMINE_DIR/limine.conf"
-
-echo
-echo "EFI contents:"
-ls -lh "$LIMINE_DIR"
-
-echo
-echo "Snapper snapshots:"
-snapper -c "$SNAPPER_CONFIG" list
-
-echo
-echo "UEFI boot entries:"
-efibootmgr -v
-
-echo
-echo "GRUB has NOT been removed."
-echo "UEFI BootOrder has NOT been changed."
-echo
-echo "Reboot only after checking the generated configuration."
-
