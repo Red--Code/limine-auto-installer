@@ -9,11 +9,17 @@ VERSION=${1:-}
 [[ -n "$VERSION" && -d "/lib/modules/$VERSION" ]] || { echo "Usage: $0 KERNEL_VERSION (matching /lib/modules entry required)" >&2; exit 1; }
 command -v mkinitramfs >/dev/null || { echo "mkinitramfs is missing; install initramfs-tools." >&2; exit 1; }
 command -v btrfs >/dev/null || { echo "btrfs-progs is missing." >&2; exit 1; }
+OUT="/boot/initrd.img-limine-restore-$VERSION"
+if [[ -f "$OUT" && "$OUT" -nt "$CONFIG_FILE" && "$OUT" -nt "$0" && "$OUT" -nt /usr/share/limine-snapper/restore-initramfs ]]; then
+    echo "$OUT"
+    exit 0
+fi
 
 CONF_DIR=/etc/initramfs-tools-limine-snapper
 rm -rf "$CONF_DIR"
 mkdir -p "$CONF_DIR"
 cp -a /etc/initramfs-tools/. "$CONF_DIR/"
+echo btrfs >> "$CONF_DIR/modules"
 mkdir -p "$CONF_DIR/hooks" "$CONF_DIR/scripts/local-premount"
 install -m 0755 /usr/share/limine-snapper/restore-initramfs "$CONF_DIR/scripts/local-premount/limine-snapper-restore"
 
@@ -40,7 +46,6 @@ HOOK
 sed -i "s|\$CONF_DIR|$CONF_DIR|g" "$CONF_DIR/hooks/limine-snapper-restore"
 chmod 0755 "$CONF_DIR/hooks/limine-snapper-restore"
 
-OUT="/boot/initrd.img-limine-restore-$VERSION"
 TMP="$OUT.tmp"
 rm -f "$TMP"
 mkinitramfs -d "$CONF_DIR" -o "$TMP" "$VERSION"
