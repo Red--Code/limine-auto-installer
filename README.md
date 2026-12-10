@@ -17,7 +17,7 @@ The installer discovers available EFI and Btrfs devices, lets you select the rel
 - Detects Snapper configurations using `snapper list-configs`, including extensionless config files such as `/etc/snapper/configs/Ario_Tek1`.
 - Adds standard Ubuntu kernel entries and entries for Snapper snapshots.
 - Creates **writable Btrfs clones** for snapshot boot entries. The original Snapper snapshots are not modified.
-- Provides an interactive permanent rollback command that preserves the previous root and updates the Btrfs default subvolume.
+- Adds explicit Limine entries for destructive, in-place restoration of each Snapper snapshot. The restore runs from a dedicated initramfs before the installed root is mounted and replaces the configured root subvolume without keeping a backup.
 - Uses Limine's `boot():` paths for the EFI-resident kernel and initramfs files.
 - Moves the Ubuntu Limine UEFI entry to the front of `BootOrder`, while retaining other entries.
 - Periodically refreshes the Limine menu and hooks into Ubuntu kernel package operations.
@@ -28,7 +28,9 @@ The installer discovers available EFI and Btrfs devices, lets you select the rel
 | --- | --- |
 | `install-limine-snapper.sh` | Interactive installer and system integration setup |
 | `update-limine-snapshots.sh` | Generates/refreshes Limine entries and writable snapshot clones |
-| `limine-snapper-restore.sh` | Permanently rolls back to a selected Snapper snapshot |
+| `limine-snapper-restore.sh` | Refreshes the Limine menu; restoration itself runs from the boot menu |
+| `limine-snapper-restore-initramfs.sh` | Performs the in-place replacement before root mount |
+| `build-limine-snapper-restore-initrd.sh` | Builds the dedicated recovery initramfs |
 
 ## Requirements and supported setup
 
@@ -101,13 +103,15 @@ Run a refresh manually:
 sudo /usr/local/sbin/update-limine-snapshots
 ```
 
-Permanently restore a Snapper snapshot:
+Refresh the Limine menu (also happens automatically every five minutes):
 
 ```bash
-sudo limine-snapper-restore
+sudo /usr/local/sbin/update-limine-snapshots
 ```
 
-The restore utility creates a fresh writable clone of the chosen snapshot, creates a read-only backup snapshot of the currently running root, adds a mount entry for the existing top-level `/.snapshots` subvolume, changes the Btrfs default subvolume, and regenerates Limine entries. Type `RESTORE` when prompted to confirm. Reboot after it reports success. Original Snapper snapshots and previous root clones are retained. Keep a recovery USB available; this operation changes the default root for bootloaders that rely on Btrfs default-subvolume behavior.
+To restore a snapshot, reboot and choose **Restore root from Snapper snapshot N (DESTRUCTIVE)** in the Limine menu. The dedicated recovery initramfs runs before Ubuntu mounts the root filesystem. It asks you to type `RESTORE`, deletes the existing configured root subvolume, then creates a writable subvolume from the selected Snapper snapshot at the exact same path. It does **not** create a backup or preserve the previous root. The original Snapper snapshot and the separate `.snapshots` / `.limine-snapshots` container subvolumes are not deleted.
+
+This is destructive and has no automatic rollback: if snapshot creation fails after the old root is deleted, the machine may not boot. Keep a separate recovery USB and backups of important data. The operation refuses to proceed if the target contains nested Btrfs subvolumes.
 
 Inspect the installed settings (root access is required):
 
@@ -292,7 +296,8 @@ Do not remove GRUB. It is intentionally left in place as a fallback.
 After Limine starts, its menu should include:
 
 - Standard Ubuntu Linux entries for detected kernel/initramfs pairs.
-- A Snapper snapshots submenu containing snapshots for which the updater could create a writable clone and find a compatible kernel/initramfs/module set.
+- A Snapper snapshots submenu with normal writable-clone boot entries.
+- Separate **DESTRUCTIVE** restore entries that replace the configured root in-place using a dedicated recovery initramfs.
 
 ### 6. How snapshot booting works
 
@@ -302,7 +307,7 @@ The updater mounts the Btrfs top-level subvolume, reads Snapper snapshots from i
 
 Changes made while booted into a snapshot clone are made to the clone, not to the original Snapper snapshot. The clone is retained for subsequent updater runs; the script does not automatically synchronize changes back to the original snapshot.
 
-The systemd timer runs periodically (after boot and then every five minutes), and Ubuntu kernel package hooks trigger refreshes after kernel installation/removal.
+The systemd timer runs periodically (after boot and then every five minutes), and Ubuntu kernel package hooks trigger refreshes after kernel installation/removal. The updater also builds or reuses a dedicated initramfs for the currently installed kernel; this recovery image includes the Btrfs userspace tool and a pre-root-mount restore script.
 
 ### 7. Troubleshooting
 
@@ -339,7 +344,7 @@ Run the updater manually and read its output:
 sudo /usr/local/sbin/update-limine-snapshots
 ```
 
-A snapshot may be skipped if its source is not a Btrfs subvolume, or if no usable matching kernel, initramfs, and `/lib/modules/<version>` tree is available.
+A snapshot is skipped if its source is not a Btrfs subvolume. Its ordinary writable-clone boot entry may also be skipped if no matching kernel, initramfs, and `/lib/modules/<version>` tree is available. The destructive restore entry uses the current installed recovery kernel.
 
 ### The machine does not boot Limine
 
