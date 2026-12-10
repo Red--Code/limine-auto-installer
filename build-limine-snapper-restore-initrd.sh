@@ -15,7 +15,7 @@ rm -rf "$CONF_DIR"
 mkdir -p "$CONF_DIR"
 cp -a /etc/initramfs-tools/. "$CONF_DIR/"
 mkdir -p "$CONF_DIR/hooks" "$CONF_DIR/scripts/local-premount"
-install -m 0755 /usr/share/limine-snapper/restore-initramfs /usr/share/limine-snapper/restore-initramfs "$CONF_DIR/scripts/local-premount/limine-snapper-restore"
+install -m 0755 /usr/share/limine-snapper/restore-initramfs "$CONF_DIR/scripts/local-premount/limine-snapper-restore"
 
 cat >"$CONF_DIR/limine-snapper-restore.conf" <<CFG
 ROOT_DEVICE=$(printf '%q' "$ROOT_DEVICE")
