@@ -23,6 +23,9 @@ cleanup() { mountpoint -q "$TOP_MNT" && umount "$TOP_MNT" || true; rmdir "$TOP_M
 trap cleanup EXIT
 mount -t btrfs -o subvolid=5 "$ROOT_DEVICE" "$TOP_MNT" || die "Could not mount Btrfs top-level from $ROOT_DEVICE. For multi-device Btrfs, mount it manually and adapt ROOT_DEVICE."
 CLONE_ROOT="$TOP_MNT/$CLONE_BASE"
+# Snapper stores its snapshots in a top-level subvolume, not inside a root clone.
+SNAPSHOT_SOURCE_DIR="$TOP_MNT${SNAPSHOT_DIR#/}"
+[[ -d "$SNAPSHOT_SOURCE_DIR" ]] || die "Top-level Snapper snapshot directory missing: $SNAPSHOT_SOURCE_DIR"
 mkdir -p "$CLONE_ROOT"
 
 # Find all available kernel/initramfs pairs, newest first.
@@ -58,7 +61,7 @@ trap 'rm -f "$BLOCK"; cleanup' EXIT
     echo '    comment: Writable Btrfs clones; original Snapper snapshots are unchanged'
 
     shopt -s nullglob
-    snapshot_paths=("$SNAPSHOT_DIR"/*/snapshot)
+    snapshot_paths=("$SNAPSHOT_SOURCE_DIR"/*/snapshot)
     shopt -u nullglob
     snapshot_count=0
 
