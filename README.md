@@ -17,6 +17,7 @@ The installer discovers available EFI and Btrfs devices, lets you select the rel
 - Detects Snapper configurations using `snapper list-configs`, including extensionless config files such as `/etc/snapper/configs/Ario_Tek1`.
 - Adds standard Ubuntu kernel entries and entries for Snapper snapshots.
 - Creates **writable Btrfs clones** for snapshot boot entries. The original Snapper snapshots are not modified.
+- Provides an interactive permanent rollback command that preserves the previous root and updates the Btrfs default subvolume.
 - Uses Limine's `boot():` paths for the EFI-resident kernel and initramfs files.
 - Moves the Ubuntu Limine UEFI entry to the front of `BootOrder`, while retaining other entries.
 - Periodically refreshes the Limine menu and hooks into Ubuntu kernel package operations.
@@ -27,6 +28,7 @@ The installer discovers available EFI and Btrfs devices, lets you select the rel
 | --- | --- |
 | `install-limine-snapper.sh` | Interactive installer and system integration setup |
 | `update-limine-snapshots.sh` | Generates/refreshes Limine entries and writable snapshot clones |
+| `limine-snapper-restore.sh` | Permanently rolls back to a selected Snapper snapshot |
 
 ## Requirements and supported setup
 
@@ -98,6 +100,14 @@ Run a refresh manually:
 ```bash
 sudo /usr/local/sbin/update-limine-snapshots
 ```
+
+Permanently restore a Snapper snapshot:
+
+```bash
+sudo limine-snapper-restore
+```
+
+The restore utility creates a fresh writable clone of the chosen snapshot, creates a read-only backup snapshot of the currently running root, adds a mount entry for the existing top-level `/.snapshots` subvolume, changes the Btrfs default subvolume, and regenerates Limine entries. Type `RESTORE` when prompted to confirm. Reboot after it reports success. Original Snapper snapshots and previous root clones are retained. Keep a recovery USB available; this operation changes the default root for bootloaders that rely on Btrfs default-subvolume behavior.
 
 Inspect the installed settings (root access is required):
 
@@ -288,7 +298,7 @@ After Limine starts, its menu should include:
 
 Snapper's original snapshots are normally read-only. This project does not change those originals.
 
-The updater mounts the Btrfs top-level subvolume, then creates a writable clone for each eligible Snapper snapshot under the configured clone directory (normally `.limine-snapshots/<snapper-config>/<snapshot-id>`). Limine entries boot those clones.
+The updater mounts the Btrfs top-level subvolume, reads Snapper snapshots from its `.snapshots` directory, then creates a writable clone for each eligible snapshot under the configured clone directory (normally `.limine-snapshots/<snapper-config>/<snapshot-id>`). Limine entries boot those clones.
 
 Changes made while booted into a snapshot clone are made to the clone, not to the original Snapper snapshot. The clone is retained for subsequent updater runs; the script does not automatically synchronize changes back to the original snapshot.
 
